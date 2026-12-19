@@ -345,6 +345,25 @@ def resolve_dns_cross_platform(target):
 
     return output
 
+def _can_use_raw_sockets():
+    """Returns True if the process can open raw ICMP sockets (needed for nmap -sS/-O/-A)."""
+    if os.name == 'nt':
+        return True
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+def _is_raw_socket_error(text):
+    low = (text or '').lower()
+    return any(k in low for k in (
+        'raw socket', 'sock_raw', 'requires root privileges',
+        'operation not permitted', 'not permitted', 'permission denied',
+        'lacking privilege', 'cap_net_raw', 'dnet: failed to open'
+    ))
+
 def _probe_tcp_port(resolved_ip, port, timeout=0.8):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -370,8 +389,8 @@ def ping_cross_platform(target):
         low = output.lower()
         if 'no such file or directory' in low or 'execution error' in low:
             fallback_reason = "ICMP ping binary unavailable"
-        elif 'not permitted' in low or 'permission denied' in low:
-            fallback_reason = "ICMP sockets blocked by container policy"
+        elif _is_raw_socket_error(output) or "couldn't open" in low or 'could not open' in low:
+            fallback_reason = "ICMP raw sockets blocked by container policy"
         elif 'command timed out' in low:
             fallback_reason = "ICMP ping timed out (target or cloud firewall may drop ICMP)"
         elif '100% packet loss' in low or '0 received' in low or '100% loss' in low:
@@ -443,8 +462,9 @@ def scan_ports_cross_platform(resolved_ip):
     try:
         import nmap
         nm = nmap.PortScanner()
-        # Fast top ports scan for initial recon
-        nm.scan(hosts=resolved_ip, arguments='-F -T4 --open')
+        # Use unprivileged TCP connect scan when container blocks raw sockets (e.g. Render)
+        nmap_args = '-F -T4 --open' if _can_use_raw_sockets() else '--unprivileged -sT -Pn -F -T4 --open'
+        nm.scan(hosts=resolved_ip, arguments=nmap_args)
         if resolved_ip in nm.all_hosts():
             for proto in nm[resolved_ip].all_protocols():
                 lport = nm[resolved_ip][proto].keys()
@@ -743,8 +763,13 @@ def _parse_nmap_progress(line, job):
         job['phase'] = f"Completed {phase}"
         return
 
+def _build_nmap_command(target, privileged=True):
+    if privileged:
+        return ['nmap', '-p-', '-A', '-T4', '-v', '--stats-every', '2s', target]
+    return ['nmap', '--unprivileged', '-sT', '-Pn', '-sV', '-sC', '-p-', '-T4', '-v', '--stats-every', '2s', target]
+
 def _run_nmap_job(job_id, user_id, target, command):
-    """Background worker that executes Nmap with live stdout streaming and ETA tracking."""
+    """Background worker that executes Nmap with live stdout streaming, ETA tracking, and unprivileged fallback."""
     def append_line(text):
         with SCAN_JOBS_LOCK:
             job = SCAN_JOBS.get(job_id)
@@ -755,20 +780,16 @@ def _run_nmap_job(job_id, user_id, target, command):
                 job['lines'] = job['lines'][-MAX_JOB_OUTPUT_LINES:]
             _parse_nmap_progress(text, job)
 
-    output = ""
-    status = 'ERROR'
-    summary = ""
-    proc = None
-    nmap_bin = shutil.which('nmap')
+    def stream_command(nmap_bin, cmd, deadline):
+        collected_lines = []
+        raw_socket_failed = False
+        timed_out_flag = False
+        cancelled_flag = False
 
-    try:
-        if not nmap_bin:
-            raise FileNotFoundError("nmap binary not found")
+        run_cmd = [nmap_bin] + cmd[1:]
+        append_line(f"[+] Executing: {' '.join(cmd)}")
 
-        run_cmd = [nmap_bin] + command[1:]
-        append_line(f"[+] Executing: {' '.join(command)}")
-
-        proc = subprocess.Popen(
+        p = subprocess.Popen(
             run_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -779,39 +800,71 @@ def _run_nmap_job(job_id, user_id, target, command):
         with SCAN_JOBS_LOCK:
             job = SCAN_JOBS.get(job_id)
             if job:
-                job['process'] = proc
-                job['phase'] = 'Starting Nmap host discovery...'
+                job['process'] = p
+                job['phase'] = 'Starting Nmap scan...'
 
-        collected = []
-        deadline = time.time() + NMAP_MAX_DURATION
-        timed_out = False
-
-        if proc.stdout is not None:
-            for raw_line in proc.stdout:
+        if p.stdout is not None:
+            for raw_line in p.stdout:
                 line = raw_line.rstrip('\r\n')
-                collected.append(line)
+                collected_lines.append(line)
                 append_line(line)
+
+                if '--unprivileged' not in cmd and _is_raw_socket_error(line):
+                    raw_socket_failed = True
+                    p.terminate()
+                    break
 
                 with SCAN_JOBS_LOCK:
                     job = SCAN_JOBS.get(job_id)
                     if job and job.get('cancel_requested'):
-                        proc.terminate()
+                        cancelled_flag = True
+                        p.terminate()
                         break
 
                 if time.time() > deadline:
-                    timed_out = True
-                    proc.kill()
+                    timed_out_flag = True
+                    p.kill()
                     break
 
         try:
-            proc.wait(timeout=5)
+            p.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+            p.kill()
+            p.wait(timeout=2)
 
         with SCAN_JOBS_LOCK:
             job = SCAN_JOBS.get(job_id)
-            cancelled = bool(job and job.get('cancel_requested'))
+            if job and job.get('cancel_requested'):
+                cancelled_flag = True
+
+        return collected_lines, raw_socket_failed, timed_out_flag, cancelled_flag
+
+    output = ""
+    status = 'ERROR'
+    summary = ""
+    active_command = list(command)
+    nmap_bin = shutil.which('nmap')
+
+    try:
+        if not nmap_bin:
+            raise FileNotFoundError("nmap binary not found")
+
+        deadline = time.time() + NMAP_MAX_DURATION
+        collected, raw_socket_failed, timed_out, cancelled = stream_command(nmap_bin, active_command, deadline)
+
+        # If container blocks raw sockets mid-launch, automatically switch to unprivileged TCP connect mode
+        if raw_socket_failed and not cancelled and not timed_out:
+            append_line("\n[*] Raw sockets blocked by hosting environment — retrying with Unprivileged TCP Scan...")
+            append_line("[*] Mode: --unprivileged -sT -Pn -sV -sC -p- (OS fingerprinting -O skipped).")
+            with SCAN_JOBS_LOCK:
+                job = SCAN_JOBS.get(job_id)
+                if job:
+                    job['phase'] = 'Switching to Unprivileged TCP Scan...'
+                    job['progress_pct'] = 0.0
+                    job['eta_seconds'] = None
+                    job['eta_updated_at'] = time.time()
+            active_command = _build_nmap_command(target, privileged=False)
+            collected, _, timed_out, cancelled = stream_command(nmap_bin, active_command, deadline)
 
         if cancelled:
             output = "\n".join(collected) + "\n\n[!] Deep scan cancelled by user."
@@ -825,9 +878,15 @@ def _run_nmap_job(job_id, user_id, target, command):
             final_state = 'error'
         else:
             output = "\n".join(collected).strip() or "Nmap completed without returning output."
-            status = 'SUCCESS'
-            summary = f"Full Nmap scan completed on {target}"
-            final_state = 'completed'
+            if _is_raw_socket_error(output) and '--unprivileged' not in active_command:
+                status = 'ERROR'
+                summary = f"Raw socket permission error on {target}"
+                final_state = 'error'
+            else:
+                status = 'SUCCESS'
+                mode_label = 'Unprivileged TCP' if '--unprivileged' in active_command else 'Full Privileged'
+                summary = f"{mode_label} Nmap scan completed on {target}"
+                final_state = 'completed'
 
     except FileNotFoundError:
         with SCAN_JOBS_LOCK:
@@ -891,7 +950,7 @@ def _run_nmap_job(job_id, user_id, target, command):
                 target=target,
                 resolved_ip=None,
                 scan_type='nmap',
-                parameters={'command': command},
+                parameters={'command': active_command},
                 status=status,
                 summary=summary,
                 full_output=output,
@@ -918,8 +977,19 @@ def scan_nmap():
     _cleanup_old_jobs()
     user = get_current_user()
     job_id = str(uuid.uuid4())
-    command = ['nmap', '-p-', '-A', '-T4', '-v', '--stats-every', '2s', target]
+    privileged = _can_use_raw_sockets()
+    command = _build_nmap_command(target, privileged=privileged)
     now = time.time()
+
+    initial_lines = [
+        f"[+] Initiating deep network assessment against: {target}",
+        (
+            "[+] Profile active: All-Ports (-p-), Aggressive Auditing (-A), Verbose (-v)"
+            if privileged else
+            "[*] Cloud container detected (no raw socket privilege) — using Unprivileged TCP mode (--unprivileged -sT -Pn -sV -sC -p-)."
+        ),
+        "[+] Live progress polling enabled (--stats-every 2s). Calculating ETA..."
+    ]
 
     with SCAN_JOBS_LOCK:
         SCAN_JOBS[job_id] = {
@@ -927,17 +997,13 @@ def scan_nmap():
             'user_id': user.id,
             'target': target,
             'status': 'running',
-            'phase': 'Initializing Nmap engine...',
+            'phase': 'Initializing Nmap engine...' if privileged else 'Initializing Unprivileged TCP Nmap...',
             'progress_pct': 0.0,
             'started_at': now,
             'finished_at': None,
             'eta_seconds': None,
             'eta_updated_at': now,
-            'lines': [
-                f"[+] Initiating deep network assessment against: {target}",
-                "[+] Profile active: All-Ports (-p-), Aggressive Auditing (-A), Verbose (-v)",
-                "[+] Live progress polling enabled (--stats-every 2s). Calculating ETA..."
-            ],
+            'lines': initial_lines,
             'report': None,
             'process': None,
             'cancel_requested': False

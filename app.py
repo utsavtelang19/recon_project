@@ -1,10 +1,16 @@
 import os
+import re
 import json
+import time
+import uuid
+import shutil
 import socket
 import subprocess
+import threading
 import ftplib
 import csv
 import io
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, date, timedelta
 
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session, flash, Response
@@ -212,12 +218,16 @@ def enforce_quota_and_log(target, scan_type, params=None):
     user.consume_check()
     return True, None, None
 
-def log_scan_result(target, resolved_ip, scan_type, parameters, status, summary, full_output):
+def log_scan_result(target, resolved_ip, scan_type, parameters, status, summary, full_output, user_id=None):
     """Saves the scan record in database."""
-    user = get_current_user()
+    if user_id is None:
+        user = get_current_user()
+        user_id = user.id if user else None
+    if user_id is None:
+        return
     try:
         log = ScanLog(
-            user_id=user.id,
+            user_id=user_id,
             target=target,
             resolved_ip=resolved_ip,
             scan_type=scan_type,
@@ -275,23 +285,38 @@ def scan_metadata():
 # ==========================================
 
 def resolve_dns_cross_platform(target):
-    """Executes system dig/nslookup, falling back to pure Python DNS resolution for serverless environments."""
+    """Executes system dig/nslookup with tight timeouts, falling back to pure Python DNS resolution."""
+    output = ""
     if os.name == 'nt':
-        dns_command = ['nslookup', '-type=any', target]
+        dns_bin = shutil.which('nslookup')
+        if dns_bin:
+            dns_command = [dns_bin, '-timeout=2', '-type=any', target]
+            output = run_command(dns_command, timeout=6)
     else:
-        dns_command = ['dig', 'any', target, '+noall', '+answer']
+        dns_bin = shutil.which('dig')
+        if dns_bin:
+            dns_command = [dns_bin, 'any', target, '+noall', '+answer', '+time=2', '+tries=1']
+            output = run_command(dns_command, timeout=6)
 
-    output = run_command(dns_command)
+    low = output.lower()
+    needs_fallback = (
+        not output.strip()
+        or 'no such file or directory' in low
+        or 'execution error' in low
+        or 'command timed out' in low
+        or 'connection timed out' in low
+        or 'no servers could be reached' in low
+    )
 
-    # If system dig/nslookup is missing (e.g. on Vercel/cloud serverless)
-    if 'No such file or directory' in output or 'Execution error' in output or not output.strip():
+    # Fallback to fast native Python DNS resolver (also avoids RFC 8482 ANY query stalls)
+    if needs_fallback:
         lines = [f"[+] DNS Nameserver Audit for {target} (via Python Native Resolver):"]
         
         # 1. Try dnspython
         try:
             import dns.resolver
             resolver = dns.resolver.Resolver()
-            resolver.timeout = 2.0
+            resolver.timeout = 1.5
             resolver.lifetime = 2.0
             for rtype in ['A', 'NS', 'MX', 'TXT', 'CNAME']:
                 try:
@@ -306,7 +331,7 @@ def resolve_dns_cross_platform(target):
         # 2. Standard library socket fallback
         try:
             host, aliases, addrs = socket.gethostbyname_ex(target)
-            if not any('A' in l for l in lines):
+            if not any(l.strip().startswith('A ') for l in lines):
                 for a in addrs:
                     lines.append(f"  A      : {a}")
             if aliases:
@@ -320,13 +345,41 @@ def resolve_dns_cross_platform(target):
 
     return output
 
-def ping_cross_platform(target):
-    """Executes ICMP ping, falling back to Python TCP RTT latency measurement for serverless environments."""
-    ping_command = ['ping', '-n', '3', target] if os.name == 'nt' else ['ping', '-c', '3', target]
-    output = run_command(ping_command)
+def _probe_tcp_port(resolved_ip, port, timeout=0.8):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        return port if s.connect_ex((resolved_ip, port)) == 0 else None
+    except Exception:
+        return None
+    finally:
+        s.close()
 
-    # If system ping binary is not installed (e.g. on Vercel serverless)
-    if 'No such file or directory' in output or 'Execution error' in output:
+def ping_cross_platform(target):
+    """Executes ICMP ping with strict per-packet timeouts, falling back quickly to concurrent Python TCP RTT probing."""
+    output = ""
+    fallback_reason = None
+    ping_bin = shutil.which('ping')
+
+    if ping_bin:
+        if os.name == 'nt':
+            ping_command = [ping_bin, '-n', '3', '-w', '1500', target]
+        else:
+            ping_command = [ping_bin, '-c', '3', '-W', '2', target]
+        output = run_command(ping_command, timeout=8)
+        low = output.lower()
+        if 'no such file or directory' in low or 'execution error' in low:
+            fallback_reason = "ICMP ping binary unavailable"
+        elif 'not permitted' in low or 'permission denied' in low:
+            fallback_reason = "ICMP sockets blocked by container policy"
+        elif 'command timed out' in low:
+            fallback_reason = "ICMP ping timed out (target or cloud firewall may drop ICMP)"
+        elif '100% packet loss' in low or '0 received' in low or '100% loss' in low:
+            fallback_reason = "ICMP echo blocked (100% loss)"
+    else:
+        fallback_reason = "ICMP ping binary not installed"
+
+    if fallback_reason:
         try:
             resolved_ip = socket.gethostbyname(target)
         except Exception:
@@ -334,26 +387,24 @@ def ping_cross_platform(target):
 
         lines = [
             f"[+] Active Host Latency Assessment: {target} ({resolved_ip})",
-            f"[*] Mode: Python Network Latency Measurement (Serverless Adaptive)\n"
+            f"[*] Mode: Python TCP Latency Probe ({fallback_reason})\n"
         ]
 
-        latencies = []
-        # Test latency across 3 attempts to HTTP/HTTPS or DNS
-        probe_ports = [80, 443, 53, 22]
+        # Probe common ports concurrently so fallback finishes in < 1s instead of ~5s
+        probe_ports = [443, 80, 53, 22]
         active_port = 80
-        for p in probe_ports:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(1.2)
-            code = s.connect_ex((resolved_ip, p))
-            s.close()
-            if code == 0:
-                active_port = p
-                break
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(_probe_tcp_port, resolved_ip, p, 0.8) for p in probe_ports]
+            for f in futures:
+                found = f.result()
+                if found is not None:
+                    active_port = found
+                    break
 
-        import time
+        latencies = []
         for i in range(1, 4):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(2.5)
+            s.settimeout(1.5)
             t0 = time.perf_counter()
             try:
                 s.connect((resolved_ip, active_port))
@@ -361,9 +412,9 @@ def ping_cross_platform(target):
                 latencies.append(lat)
                 lines.append(f"  Probe {i}: Reply from {resolved_ip}: port={active_port} time={lat:.2f}ms")
             except Exception:
-                # If RST received quickly, host is online
                 lat = (time.perf_counter() - t0) * 1000.0
-                if lat < 2400:
+                # Fast RST still confirms the host is online
+                if lat < 1400:
                     latencies.append(lat)
                     lines.append(f"  Probe {i}: Reply from {resolved_ip}: TCP ACK time={lat:.2f}ms")
                 else:
@@ -378,7 +429,7 @@ def ping_cross_platform(target):
             lines.append(f"  Round Trip Time: Min = {min(latencies):.2f}ms, Max = {max(latencies):.2f}ms, Avg = {avg_lat:.2f}ms")
             lines.append("[+] Status: Host is ONLINE and responsive.")
         else:
-            lines.append(f"[-] Host did not respond on common network ports.")
+            lines.append("[-] Host did not respond to ICMP or common TCP ports (443, 80, 53, 22).")
 
         return "\n".join(lines)
 
@@ -454,6 +505,8 @@ def scan_dns():
     target = data.get('target', '').strip()
     if not target:
         return jsonify({'error': 'No target provided'}), 400
+    if target.startswith('-'):
+        return jsonify({'error': 'Invalid target format.'}), 400
 
     can_proceed, err_resp, code = enforce_quota_and_log(target, 'dns')
     if not can_proceed:
@@ -487,6 +540,8 @@ def scan_ping():
     target = data.get('target', '').strip()
     if not target:
         return jsonify({'error': 'No target provided'}), 400
+    if target.startswith('-'):
+        return jsonify({'error': 'Invalid target format.'}), 400
 
     can_proceed, err_resp, code = enforce_quota_and_log(target, 'ping')
     if not can_proceed:
@@ -520,6 +575,8 @@ def scan_ports():
     target = data.get('target', '').strip()
     if not target:
         return jsonify({'error': 'No target provided'}), 400
+    if target.startswith('-'):
+        return jsonify({'error': 'Invalid target format.'}), 400
 
     can_proceed, err_resp, code = enforce_quota_and_log(target, 'ports')
     if not can_proceed:
@@ -612,91 +669,363 @@ def anonymous_check():
         'daily_limit': user.daily_limit
     })
 
+# ==========================================
+# DEEP NMAP BACKGROUND JOB ENGINE (LIVE ETA)
+# ==========================================
+
+SCAN_JOBS = {}
+SCAN_JOBS_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 3600
+MAX_JOB_OUTPUT_LINES = 2000
+NMAP_MAX_DURATION = 1200
+
+TIMING_RE = re.compile(
+    r'About\s+([\d.]+)%\s+done;\s+ETC:\s+[\d:]+\s+\((\d+):(\d+):(\d+)\s+remaining\)',
+    re.IGNORECASE
+)
+PHASE_STATS_RE = re.compile(r'undergoing\s+([^,\n]+)', re.IGNORECASE)
+PHASE_INIT_RE = re.compile(r'Initiating\s+(.+?)\s+at\s+[\d:]+', re.IGNORECASE)
+PHASE_DONE_RE = re.compile(r'Completed\s+(.+?)\s+at\s+[\d:]+', re.IGNORECASE)
+
+def _format_duration(seconds):
+    if seconds is None:
+        return "Calculating..."
+    seconds = max(0, int(round(seconds)))
+    hrs, rem = divmod(seconds, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    if mins > 0:
+        return f"{mins}m {secs:02d}s"
+    return f"{secs}s"
+
+def _cleanup_old_jobs():
+    now = time.time()
+    with SCAN_JOBS_LOCK:
+        expired = [
+            jid for jid, job in SCAN_JOBS.items()
+            if job.get('status') != 'running' and (now - job.get('finished_at', now)) > JOB_TTL_SECONDS
+        ]
+        for jid in expired:
+            SCAN_JOBS.pop(jid, None)
+
+def _parse_nmap_progress(line, job):
+    """Updates job progress percentage, current phase, and ETA from Nmap verbose/stats lines."""
+    timing_match = TIMING_RE.search(line)
+    if timing_match:
+        pct = float(timing_match.group(1))
+        hrs = int(timing_match.group(2))
+        mins = int(timing_match.group(3))
+        secs = int(timing_match.group(4))
+        eta_sec = hrs * 3600 + mins * 60 + secs
+        job['progress_pct'] = min(99.9, max(0.0, pct))
+        job['eta_seconds'] = eta_sec
+        job['eta_updated_at'] = time.time()
+        return
+
+    init_match = PHASE_INIT_RE.search(line)
+    if init_match:
+        phase = init_match.group(1).strip()
+        job['phase'] = phase
+        job['progress_pct'] = 0.0
+        job['eta_seconds'] = None
+        job['eta_updated_at'] = time.time()
+        return
+
+    stats_match = PHASE_STATS_RE.search(line)
+    if stats_match:
+        job['phase'] = stats_match.group(1).strip()
+        return
+
+    done_match = PHASE_DONE_RE.search(line)
+    if done_match:
+        phase = done_match.group(1).strip()
+        job['phase'] = f"Completed {phase}"
+        return
+
+def _run_nmap_job(job_id, user_id, target, command):
+    """Background worker that executes Nmap with live stdout streaming and ETA tracking."""
+    def append_line(text):
+        with SCAN_JOBS_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if not job:
+                return
+            job['lines'].append(text)
+            if len(job['lines']) > MAX_JOB_OUTPUT_LINES:
+                job['lines'] = job['lines'][-MAX_JOB_OUTPUT_LINES:]
+            _parse_nmap_progress(text, job)
+
+    output = ""
+    status = 'ERROR'
+    summary = ""
+    proc = None
+    nmap_bin = shutil.which('nmap')
+
+    try:
+        if not nmap_bin:
+            raise FileNotFoundError("nmap binary not found")
+
+        run_cmd = [nmap_bin] + command[1:]
+        append_line(f"[+] Executing: {' '.join(command)}")
+
+        proc = subprocess.Popen(
+            run_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            shell=False
+        )
+        with SCAN_JOBS_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if job:
+                job['process'] = proc
+                job['phase'] = 'Starting Nmap host discovery...'
+
+        collected = []
+        deadline = time.time() + NMAP_MAX_DURATION
+        timed_out = False
+
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip('\r\n')
+                collected.append(line)
+                append_line(line)
+
+                with SCAN_JOBS_LOCK:
+                    job = SCAN_JOBS.get(job_id)
+                    if job and job.get('cancel_requested'):
+                        proc.terminate()
+                        break
+
+                if time.time() > deadline:
+                    timed_out = True
+                    proc.kill()
+                    break
+
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
+        with SCAN_JOBS_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            cancelled = bool(job and job.get('cancel_requested'))
+
+        if cancelled:
+            output = "\n".join(collected) + "\n\n[!] Deep scan cancelled by user."
+            status = 'ERROR'
+            summary = f"Deep scan cancelled by user for {target}"
+            final_state = 'cancelled'
+        elif timed_out:
+            output = "\n".join(collected) + "\n\n[!] The deep Nmap scan timed out (longer than 20 minutes)."
+            status = 'ERROR'
+            summary = 'Deep scan timed out'
+            final_state = 'error'
+        else:
+            output = "\n".join(collected).strip() or "Nmap completed without returning output."
+            status = 'SUCCESS'
+            summary = f"Full Nmap scan completed on {target}"
+            final_state = 'completed'
+
+    except FileNotFoundError:
+        with SCAN_JOBS_LOCK:
+            job = SCAN_JOBS.get(job_id)
+            if job:
+                job['phase'] = 'Running fast socket audit fallback...'
+                job['progress_pct'] = 25.0
+                job['eta_seconds'] = 4
+                job['eta_updated_at'] = time.time()
+
+        try:
+            resolved_ip = socket.gethostbyname(target)
+        except Exception:
+            resolved_ip = target
+
+        open_ports, _ = scan_ports_cross_platform(resolved_ip)
+        lines = [
+            f"Starting Enterprise Reconnaissance Report for: {target} ({resolved_ip})",
+            "Host is up. Evaluated core enterprise network services.\n",
+            "PORT      STATE  SERVICE",
+            "----------------------------------------"
+        ]
+        for p in open_ports:
+            lines.append(f"{str(p['port']) + '/tcp':<9} {p['state']:<6} {p['service']}")
+        if not open_ports:
+            lines.append("All scanned top ports are closed or filtered.")
+        lines.append("\n========================================================")
+        lines.append("[*] AUDIT PROFILE NOTE: Cloud Serverless Environment Active.")
+        lines.append("[*] Ports probed via high-speed asynchronous TCP socket engine.")
+        lines.append("[*] For raw kernel packet OS fingerprinting (-A / 65535 ports),")
+        lines.append("    deploy with Render Docker using our included Dockerfile!")
+        lines.append("========================================================")
+        output = "\n".join(lines)
+        status = 'SUCCESS'
+        summary = f"Serverless port audit completed for {target} ({len(open_ports)} open ports)"
+        final_state = 'completed'
+    except Exception as e:
+        output = f'Nmap execution notice: {str(e)}'
+        status = 'ERROR'
+        summary = f"Execution notice: {str(e)}"
+        final_state = 'error'
+
+    with SCAN_JOBS_LOCK:
+        job = SCAN_JOBS.get(job_id)
+        if job:
+            job['status'] = final_state
+            job['report'] = output
+            job['progress_pct'] = 100.0 if final_state == 'completed' else job.get('progress_pct', 0.0)
+            job['eta_seconds'] = 0 if final_state == 'completed' else None
+            job['phase'] = (
+                'Scan completed' if final_state == 'completed'
+                else 'Scan cancelled' if final_state == 'cancelled'
+                else 'Scan failed / timed out'
+            )
+            job['finished_at'] = time.time()
+            job['process'] = None
+
+    with app.app_context():
+        try:
+            log_scan_result(
+                target=target,
+                resolved_ip=None,
+                scan_type='nmap',
+                parameters={'command': command},
+                status=status,
+                summary=summary,
+                full_output=output,
+                user_id=user_id
+            )
+        finally:
+            db.session.remove()
+
 @app.route('/api/scan/nmap', methods=['POST'])
 @login_required
 def scan_nmap():
     data = request.json or {}
     target = data.get('target', '').strip()
-    
+
     if not target:
         return jsonify({'error': 'No target IP or domain provided'}), 400
+    if target.startswith('-'):
+        return jsonify({'error': 'Invalid target format.'}), 400
 
     can_proceed, err_resp, code = enforce_quota_and_log(target, 'nmap')
     if not can_proceed:
         return err_resp, code
 
+    _cleanup_old_jobs()
     user = get_current_user()
-    command = ['nmap', '-p-', '-A', '-T4', '-v', target]
-    
-    try:
-        result = subprocess.run(
-            command, 
-            capture_output=True, 
-            text=True, 
-            timeout=1200,
-            shell=False
-        )
-        output = result.stdout if result.stdout else result.stderr
-        status = 'SUCCESS'
-        summary = f"Full Nmap scan completed on {target}"
-    except subprocess.TimeoutExpired:
-        output = 'The deep Nmap scan timed out (longer than 20 minutes).'
-        status = 'ERROR'
-        summary = 'Deep scan timed out'
-    except Exception as e:
-        # If nmap binary is missing (e.g. serverless Vercel), run deep socket audit fallback
-        if 'No such file or directory' in str(e) or 'not found' in str(e).lower():
-            try:
-                resolved_ip = socket.gethostbyname(target)
-            except Exception:
-                resolved_ip = target
+    job_id = str(uuid.uuid4())
+    command = ['nmap', '-p-', '-A', '-T4', '-v', '--stats-every', '2s', target]
+    now = time.time()
 
-            open_ports, _ = scan_ports_cross_platform(resolved_ip)
-            
-            lines = [
-                f"Starting Enterprise Reconnaissance Report for: {target} ({resolved_ip})",
-                f"Host is up. Evaluated core enterprise network services.\n",
-                f"PORT      STATE  SERVICE",
-                f"----------------------------------------"
-            ]
-            for p in open_ports:
-                lines.append(f"{str(p['port']) + '/tcp':<9} {p['state']:<6} {p['service']}")
+    with SCAN_JOBS_LOCK:
+        SCAN_JOBS[job_id] = {
+            'job_id': job_id,
+            'user_id': user.id,
+            'target': target,
+            'status': 'running',
+            'phase': 'Initializing Nmap engine...',
+            'progress_pct': 0.0,
+            'started_at': now,
+            'finished_at': None,
+            'eta_seconds': None,
+            'eta_updated_at': now,
+            'lines': [
+                f"[+] Initiating deep network assessment against: {target}",
+                "[+] Profile active: All-Ports (-p-), Aggressive Auditing (-A), Verbose (-v)",
+                "[+] Live progress polling enabled (--stats-every 2s). Calculating ETA..."
+            ],
+            'report': None,
+            'process': None,
+            'cancel_requested': False
+        }
 
-            if not open_ports:
-                lines.append("All scanned top ports are closed or filtered.")
-
-            lines.append("\n========================================================")
-            lines.append("[*] AUDIT PROFILE NOTE: Cloud Serverless Environment Active.")
-            lines.append("[*] Ports probed via high-speed asynchronous TCP socket engine.")
-            lines.append("[*] For raw kernel packet OS fingerprinting (-A / 65535 ports),")
-            lines.append("    deploy with Render Docker using our included Dockerfile!")
-            lines.append("========================================================")
-
-            output = "\n".join(lines)
-            status = 'SUCCESS'
-            summary = f"Serverless port audit completed for {target} ({len(open_ports)} open ports)"
-        else:
-            output = f'Nmap execution notice: {str(e)}'
-            status = 'ERROR'
-            summary = f"Execution notice: {str(e)}"
-
-    log_scan_result(
-        target=target,
-        resolved_ip=None,
-        scan_type='nmap',
-        parameters={'command': command},
-        status=status,
-        summary=summary,
-        full_output=output
+    worker = threading.Thread(
+        target=_run_nmap_job,
+        args=(job_id, user.id, target, command),
+        daemon=True
     )
+    worker.start()
 
     return jsonify({
-        'status': 'success' if status == 'SUCCESS' else 'error',
-        'report': output,
+        'job_id': job_id,
+        'status': 'running',
+        'phase': 'Initializing Nmap engine...',
+        'progress_pct': 0.0,
+        'elapsed_seconds': 0,
+        'eta_seconds': None,
+        'eta_text': 'Calculating ETA...',
         'remaining_checks': user.get_remaining_checks(),
         'checks_today': user.checks_today,
         'daily_limit': user.daily_limit
-    })
+    }), 202
+
+@app.route('/api/scan/nmap/status/<job_id>', methods=['GET'])
+@login_required
+def scan_nmap_status(job_id):
+    user = get_current_user()
+    with SCAN_JOBS_LOCK:
+        job = SCAN_JOBS.get(job_id)
+        if not job:
+            return jsonify({'error': 'Scan job not found or expired.'}), 404
+        if job['user_id'] != user.id and not user.is_admin():
+            return jsonify({'error': 'Unauthorized access to scan job.'}), 403
+
+        now = time.time()
+        end_ts = job['finished_at'] if job['finished_at'] else now
+        elapsed = max(0, int(end_ts - job['started_at']))
+
+        eta_seconds = job['eta_seconds']
+        if job['status'] == 'running' and eta_seconds is not None:
+            drift = max(0, now - (job.get('eta_updated_at') or now))
+            eta_seconds = max(0, int(round(eta_seconds - drift)))
+
+        if job['status'] == 'completed':
+            eta_text = 'Completed'
+        elif job['status'] == 'cancelled':
+            eta_text = 'Cancelled'
+        elif job['status'] == 'error':
+            eta_text = 'Stopped'
+        elif eta_seconds is None:
+            eta_text = 'Calculating ETA...'
+        else:
+            eta_text = f"~{_format_duration(eta_seconds)} remaining"
+
+        return jsonify({
+            'job_id': job_id,
+            'status': job['status'],
+            'phase': job['phase'],
+            'progress_pct': round(job['progress_pct'], 1),
+            'elapsed_seconds': elapsed,
+            'elapsed_text': _format_duration(elapsed),
+            'eta_seconds': eta_seconds,
+            'eta_text': eta_text,
+            'output': "\n".join(job['lines']),
+            'report': job['report']
+        })
+
+@app.route('/api/scan/nmap/cancel/<job_id>', methods=['POST'])
+@login_required
+def scan_nmap_cancel(job_id):
+    user = get_current_user()
+    with SCAN_JOBS_LOCK:
+        job = SCAN_JOBS.get(job_id)
+        if not job:
+            return jsonify({'error': 'Scan job not found or expired.'}), 404
+        if job['user_id'] != user.id and not user.is_admin():
+            return jsonify({'error': 'Unauthorized access to scan job.'}), 403
+        if job['status'] == 'running':
+            job['cancel_requested'] = True
+            proc = job.get('process')
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+    return jsonify({'status': 'cancelling', 'job_id': job_id})
 
 # Initialize the database on startup
 init_database()

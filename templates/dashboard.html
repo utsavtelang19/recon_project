@@ -93,20 +93,20 @@
 
     <div class="grid-2" style="margin-top: 20px;">
         <div class="card" style="background: var(--bg-dark);">
-            <h3 style="color: var(--accent-blue);">Target Metadata</h3>
+            <h3 style="color: var(--accent-blue);">Target Metadata <span id="metaTimer" class="scan-eta-badge"></span></h3>
             <p><strong>Input Target:</strong> <span id="metaTarget">N/A</span></p>
             <p><strong>Resolved IP:</strong> <span id="metaIP">N/A</span></p>
         </div>
         <div class="card" style="background: var(--bg-dark);">
-            <h3 style="color: var(--accent-green);">Active Live Ping</h3>
+            <h3 style="color: var(--accent-green);">Active Live Ping <span id="pingTimer" class="scan-eta-badge"></span></h3>
             <pre id="pingResult">Awaiting scan execution...</pre>
         </div>
         <div class="card" style="background: var(--bg-dark);">
-            <h3 style="color: var(--accent-gold);">DNS / Nameserver Records</h3>
+            <h3 style="color: var(--accent-gold);">DNS / Nameserver Records <span id="dnsTimer" class="scan-eta-badge"></span></h3>
             <pre id="dnsResult">Awaiting scan execution...</pre>
         </div>
         <div class="card" style="background: var(--bg-dark);">
-            <h3 style="color: var(--accent-orange);">Core Port Infrastructure</h3>
+            <h3 style="color: var(--accent-orange);">Core Port Infrastructure <span id="portTimer" class="scan-eta-badge"></span></h3>
             <pre id="portResult">Awaiting scan execution...</pre>
         </div>
     </div>
@@ -146,7 +146,22 @@
 
     <div style="display: flex; gap: 10px; flex-wrap: wrap;">
         <input type="text" id="nmap-target" placeholder="e.g., scanme.nmap.org or 192.168.1.1" style="flex: 1; min-width: 280px; margin-bottom: 0;">
-        <button onclick="runComprehensiveNmapScan()" class="btn-blue">Launch Deep Scan</button>
+        <button id="btnDeepScan" onclick="runComprehensiveNmapScan()" class="btn-blue">Launch Deep Scan</button>
+        <button id="btnCancelDeepScan" onclick="cancelDeepScan()" class="btn-danger" style="display: none;">Stop Scan</button>
+    </div>
+
+    <div id="nmap-progress-panel" class="deep-scan-progress">
+        <div class="deep-scan-meta">
+            <span><strong>Phase:</strong> <span id="nmap-phase" style="color: var(--accent-blue);">Initializing...</span></span>
+            <span id="nmap-percent" style="color: var(--accent-green); font-weight: bold;">0.0%</span>
+        </div>
+        <div class="progress-track">
+            <div id="nmap-progress-bar" class="progress-fill indeterminate"></div>
+        </div>
+        <div class="deep-scan-stats">
+            <span>Elapsed: <strong id="nmap-elapsed" style="color: var(--text-primary);">0s</strong></span>
+            <span>Estimated Time Remaining: <strong id="nmap-eta" style="color: var(--accent-gold);">Calculating ETA...</strong></span>
+        </div>
     </div>
 
     <h4 style="margin-top: 20px; margin-bottom: 6px; font-size: 13px; color: #c9d1d9;">Comprehensive Terminal Stream:</h4>
@@ -304,17 +319,83 @@
         }
     }
 
+    // Helpers for live elapsed / ETA formatting
+    function formatDuration(totalSeconds) {
+        if (totalSeconds === null || totalSeconds === undefined || isNaN(totalSeconds)) {
+            return 'Calculating...';
+        }
+        const s = Math.max(0, Math.round(totalSeconds));
+        const hrs = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        const secs = s % 60;
+        if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+        if (mins > 0) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+        return `${secs}s`;
+    }
+
+    const reconTimers = {};
+    let pendingReconCount = 0;
+
+    function startCardTimer(key, badgeId, preId, baseMessage, estimateSeconds) {
+        if (reconTimers[key]) clearInterval(reconTimers[key]);
+        const startMs = Date.now();
+        const badge = document.getElementById(badgeId);
+        const pre = preId ? document.getElementById(preId) : null;
+
+        const tick = () => {
+            const elapsed = (Date.now() - startMs) / 1000;
+            const remaining = Math.ceil(estimateSeconds - elapsed);
+            const etaLabel = remaining > 0 ? `Est. ~${remaining}s left` : 'Finalizing...';
+            if (badge) {
+                badge.className = 'scan-eta-badge';
+                badge.innerText = `${Math.floor(elapsed)}s | ${etaLabel}`;
+            }
+            if (pre) {
+                pre.innerText = `${baseMessage}\nElapsed: ${Math.floor(elapsed)}s | ${etaLabel}`;
+            }
+        };
+
+        tick();
+        reconTimers[key] = setInterval(tick, 1000);
+        return startMs;
+    }
+
+    function stopCardTimer(key, badgeId, startMs, isError = false) {
+        if (reconTimers[key]) {
+            clearInterval(reconTimers[key]);
+            delete reconTimers[key];
+        }
+        const badge = document.getElementById(badgeId);
+        if (badge) {
+            const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
+            badge.className = `scan-eta-badge ${isError ? 'error' : 'done'}`;
+            badge.innerText = isError ? `Stopped (${elapsed}s)` : `Done in ${elapsed}s`;
+        }
+        pendingReconCount = Math.max(0, pendingReconCount - 1);
+        if (pendingReconCount === 0) {
+            document.getElementById('loadingText').style.display = 'none';
+            const btn = document.getElementById('btnExecuteScan');
+            if (btn) btn.disabled = false;
+        }
+    }
+
     // Module 1: Initial Recon Scanner
     function startRecon() {
         const targetValue = document.getElementById('targetInput').value.trim();
         if (!targetValue) return alert("Please enter a valid target IP or Domain.");
 
+        const btn = document.getElementById('btnExecuteScan');
+        if (btn) btn.disabled = true;
+
+        pendingReconCount = 4;
         document.getElementById('loadingText').style.display = 'block';
         document.getElementById('metaTarget').innerText = targetValue;
         document.getElementById('metaIP').innerText = "Resolving...";
-        document.getElementById('pingResult').innerText = "Executing live ping...";
-        document.getElementById('dnsResult').innerText = "Fetching DNS records...";
-        document.getElementById('portResult').innerText = "Scanning ports (takes a few moments)...";
+
+        const metaStart = startCardTimer('meta', 'metaTimer', null, '', 3);
+        const pingStart = startCardTimer('ping', 'pingTimer', 'pingResult', 'Executing live ping (ICMP / TCP latency fallback)...', 8);
+        const dnsStart = startCardTimer('dns', 'dnsTimer', 'dnsResult', 'Fetching DNS / nameserver records...', 6);
+        const portStart = startCardTimer('ports', 'portTimer', 'portResult', 'Scanning core ports...', 15);
 
         const payload = { target: targetValue };
 
@@ -329,14 +410,23 @@
             if (status === 429) {
                 showQuotaModal(data.daily_limit);
                 document.getElementById('metaIP').innerText = "Daily Quota Reached";
+                stopCardTimer('meta', 'metaTimer', metaStart, true);
                 return;
             }
             if (data.resolved_ip) {
                 document.getElementById('metaIP').innerText = data.resolved_ip;
                 updateQuotaDisplay(data);
+                stopCardTimer('meta', 'metaTimer', metaStart, false);
+            } else {
+                document.getElementById('metaIP').innerText = data.error || "Resolution failed";
+                stopCardTimer('meta', 'metaTimer', metaStart, true);
             }
         })
-        .catch(err => console.error(err));
+        .catch(err => {
+            console.error(err);
+            document.getElementById('metaIP').innerText = "Network error during resolution.";
+            stopCardTimer('meta', 'metaTimer', metaStart, true);
+        });
 
         // 2. Ping check
         fetch('/api/scan/ping', {
@@ -348,12 +438,18 @@
         .then(({ status, data }) => {
             if (status === 429) {
                 document.getElementById('pingResult').innerText = "Quota limit reached.";
+                stopCardTimer('ping', 'pingTimer', pingStart, true);
                 return;
             }
             document.getElementById('pingResult').innerText = data.ping || data.error;
             updateQuotaDisplay(data);
+            stopCardTimer('ping', 'pingTimer', pingStart, !data.ping);
         })
-        .catch(err => console.error(err));
+        .catch(err => {
+            console.error(err);
+            document.getElementById('pingResult').innerText = "Ping request failed: " + err;
+            stopCardTimer('ping', 'pingTimer', pingStart, true);
+        });
 
         // 3. DNS check
         fetch('/api/scan/dns', {
@@ -365,12 +461,18 @@
         .then(({ status, data }) => {
             if (status === 429) {
                 document.getElementById('dnsResult').innerText = "Quota limit reached.";
+                stopCardTimer('dns', 'dnsTimer', dnsStart, true);
                 return;
             }
             document.getElementById('dnsResult').innerText = data.dns || data.error;
             updateQuotaDisplay(data);
+            stopCardTimer('dns', 'dnsTimer', dnsStart, !data.dns);
         })
-        .catch(err => console.error(err));
+        .catch(err => {
+            console.error(err);
+            document.getElementById('dnsResult').innerText = "DNS lookup failed: " + err;
+            stopCardTimer('dns', 'dnsTimer', dnsStart, true);
+        });
 
         // 4. Ports check
         fetch('/api/scan/ports', {
@@ -380,9 +482,9 @@
         })
         .then(res => res.json().then(data => ({ status: res.status, data })))
         .then(({ status, data }) => {
-            document.getElementById('loadingText').style.display = 'none';
             if (status === 429) {
                 document.getElementById('portResult').innerText = "Quota limit reached.";
+                stopCardTimer('ports', 'portTimer', portStart, true);
                 return;
             }
             if (Array.isArray(data.ports)) {
@@ -401,10 +503,12 @@
                 document.getElementById('portResult').innerText = data.ports || data.error;
             }
             updateQuotaDisplay(data);
+            stopCardTimer('ports', 'portTimer', portStart, !data.ports && !!data.error);
         })
         .catch(err => {
-            document.getElementById('loadingText').style.display = 'none';
             console.error(err);
+            document.getElementById('portResult').innerText = "Port scan failed: " + err;
+            stopCardTimer('ports', 'portTimer', portStart, true);
         });
     }
 
@@ -453,7 +557,141 @@
         });
     }
 
-    // Module 3: Enterprise Nmap Scanner
+    // Module 3: Enterprise Nmap Scanner (Background job + live ETA)
+    let activeNmapJobId = null;
+    let nmapPollTimer = null;
+    let nmapTickTimer = null;
+    let nmapLocalElapsed = 0;
+    let nmapLocalEta = null;
+
+    function stopNmapTimers() {
+        if (nmapPollTimer) {
+            clearInterval(nmapPollTimer);
+            nmapPollTimer = null;
+        }
+        if (nmapTickTimer) {
+            clearInterval(nmapTickTimer);
+            nmapTickTimer = null;
+        }
+    }
+
+    function setNmapButtons(isRunning) {
+        const launchBtn = document.getElementById('btnDeepScan');
+        const cancelBtn = document.getElementById('btnCancelDeepScan');
+        if (launchBtn) launchBtn.disabled = isRunning;
+        if (cancelBtn) {
+            cancelBtn.style.display = isRunning ? 'inline-block' : 'none';
+            cancelBtn.disabled = false;
+            cancelBtn.innerText = 'Stop Scan';
+        }
+    }
+
+    function updateNmapProgressUI(phase, pct, elapsedSec, etaSec, state = 'running') {
+        const panel = document.getElementById('nmap-progress-panel');
+        const phaseElem = document.getElementById('nmap-phase');
+        const pctElem = document.getElementById('nmap-percent');
+        const barElem = document.getElementById('nmap-progress-bar');
+        const elapsedElem = document.getElementById('nmap-elapsed');
+        const etaElem = document.getElementById('nmap-eta');
+
+        panel.className = 'deep-scan-progress active';
+        if (state === 'completed') panel.classList.add('completed');
+        if (state === 'error' || state === 'cancelled') panel.classList.add('error');
+
+        if (phaseElem) phaseElem.innerText = phase || 'Scanning...';
+        if (elapsedElem) elapsedElem.innerText = formatDuration(elapsedSec);
+
+        if (state === 'completed') {
+            if (pctElem) pctElem.innerText = '100.0%';
+            if (barElem) {
+                barElem.className = 'progress-fill';
+                barElem.style.width = '100%';
+            }
+            if (etaElem) etaElem.innerText = 'Completed';
+            return;
+        }
+
+        if (state === 'cancelled' || state === 'error') {
+            if (barElem) {
+                barElem.className = 'progress-fill';
+                barElem.style.width = `${Math.max(0, Math.min(100, pct || 0))}%`;
+            }
+            if (etaElem) etaElem.innerText = state === 'cancelled' ? 'Cancelled' : 'Stopped';
+            return;
+        }
+
+        if (etaSec === null || etaSec === undefined) {
+            if (pctElem) pctElem.innerText = pct > 0 ? `${pct.toFixed(1)}%` : 'In progress';
+            if (barElem) {
+                if (pct > 0) {
+                    barElem.className = 'progress-fill';
+                    barElem.style.width = `${Math.min(99, pct)}%`;
+                } else {
+                    barElem.className = 'progress-fill indeterminate';
+                    barElem.style.width = '';
+                }
+            }
+            if (etaElem) etaElem.innerText = 'Calculating ETA...';
+        } else {
+            if (pctElem) pctElem.innerText = `${pct.toFixed(1)}%`;
+            if (barElem) {
+                barElem.className = 'progress-fill';
+                barElem.style.width = `${Math.min(99, Math.max(2, pct))}%`;
+            }
+            if (etaElem) etaElem.innerText = `~${formatDuration(etaSec)} remaining`;
+        }
+    }
+
+    function pollNmapJob(jobId) {
+        const terminal = document.getElementById('nmap-report');
+
+        fetch(`/api/scan/nmap/status/${jobId}`)
+        .then(res => res.json().then(data => ({ status: res.status, data })))
+        .then(({ status, data }) => {
+            if (status !== 200) {
+                stopNmapTimers();
+                setNmapButtons(false);
+                updateNmapProgressUI('Job unavailable', 0, nmapLocalElapsed, null, 'error');
+                terminal.textContent += `\n[!] ${data.error || 'Unable to fetch scan status.'}`;
+                terminal.style.color = 'var(--accent-red)';
+                return;
+            }
+
+            nmapLocalElapsed = data.elapsed_seconds || 0;
+            nmapLocalEta = data.eta_seconds;
+
+            if (data.status === 'running') {
+                updateNmapProgressUI(data.phase, data.progress_pct || 0, nmapLocalElapsed, nmapLocalEta, 'running');
+                if (data.output) {
+                    terminal.textContent = data.output;
+                    terminal.scrollTop = terminal.scrollHeight;
+                }
+            } else {
+                stopNmapTimers();
+                setNmapButtons(false);
+                activeNmapJobId = null;
+                updateNmapProgressUI(data.phase, data.progress_pct || 0, nmapLocalElapsed, 0, data.status);
+                terminal.textContent = data.report || data.output || 'Scan finished.';
+                terminal.style.color = data.status === 'completed' ? 'var(--accent-green)' : 'var(--accent-red)';
+                terminal.scrollTop = terminal.scrollHeight;
+            }
+        })
+        .catch(err => {
+            console.error('Nmap status poll error:', err);
+        });
+    }
+
+    function cancelDeepScan() {
+        if (!activeNmapJobId) return;
+        const cancelBtn = document.getElementById('btnCancelDeepScan');
+        if (cancelBtn) {
+            cancelBtn.disabled = true;
+            cancelBtn.innerText = 'Stopping...';
+        }
+        fetch(`/api/scan/nmap/cancel/${activeNmapJobId}`, { method: 'POST' })
+            .catch(err => console.error('Cancel error:', err));
+    }
+
     function runComprehensiveNmapScan() {
         const targetInput = document.getElementById('nmap-target');
         const target = targetInput.value.trim();
@@ -461,10 +699,16 @@
 
         if (!target) return alert('Please enter a valid target IP or Domain.');
 
-        terminal.innerHTML = `[+] Initiating deep network assessment against: ${target}\n` +
+        stopNmapTimers();
+        setNmapButtons(true);
+        nmapLocalElapsed = 0;
+        nmapLocalEta = null;
+
+        terminal.textContent = `[+] Initiating deep network assessment against: ${target}\n` +
             `[+] Profile active: All-Ports (-p-), Aggressive Auditing (-A), Verbose (-v)\n` +
-            `[+] Scanning in background. Output will stream once completed...`;
-        terminal.style.color = "var(--accent-green)";
+            `[+] Starting background scan job with live ETA tracking...`;
+        terminal.style.color = 'var(--accent-green)';
+        updateNmapProgressUI('Initializing Nmap engine...', 0, 0, null, 'running');
 
         fetch('/api/scan/nmap', {
             method: 'POST',
@@ -474,20 +718,47 @@
         .then(res => res.json().then(data => ({ status: res.status, data })))
         .then(({ status, data }) => {
             if (status === 429) {
+                setNmapButtons(false);
                 showQuotaModal(data.daily_limit);
-                terminal.innerHTML = `[!] DAILY SCAN QUOTA EXCEEDED: ${data.error}`;
-                terminal.style.color = "var(--accent-red)";
+                updateNmapProgressUI('Quota exceeded', 0, 0, null, 'error');
+                terminal.textContent = `[!] DAILY SCAN QUOTA EXCEEDED: ${data.error}`;
+                terminal.style.color = 'var(--accent-red)';
                 return;
             }
-            terminal.innerHTML = data.report || data.error;
-            if (data.status === 'error') {
-                terminal.style.color = "var(--accent-red)";
+            if (status >= 400 || !data.job_id) {
+                setNmapButtons(false);
+                updateNmapProgressUI('Failed to start', 0, 0, null, 'error');
+                terminal.textContent = `[!] ${data.error || 'Could not start deep scan.'}`;
+                terminal.style.color = 'var(--accent-red)';
+                return;
             }
+
             updateQuotaDisplay(data);
+            activeNmapJobId = data.job_id;
+
+            // Smooth 1-second UI countdown between server polls
+            nmapTickTimer = setInterval(() => {
+                nmapLocalElapsed += 1;
+                if (nmapLocalEta !== null && nmapLocalEta > 0) {
+                    nmapLocalEta -= 1;
+                }
+                const elapsedElem = document.getElementById('nmap-elapsed');
+                const etaElem = document.getElementById('nmap-eta');
+                if (elapsedElem) elapsedElem.innerText = formatDuration(nmapLocalElapsed);
+                if (etaElem && nmapLocalEta !== null) {
+                    etaElem.innerText = `~${formatDuration(nmapLocalEta)} remaining`;
+                }
+            }, 1000);
+
+            // Poll live status & output every 1.5s
+            pollNmapJob(activeNmapJobId);
+            nmapPollTimer = setInterval(() => pollNmapJob(activeNmapJobId), 1500);
         })
         .catch(err => {
-            terminal.innerHTML = "[!] Web service communication breakdown: " + err;
-            terminal.style.color = "var(--accent-red)";
+            setNmapButtons(false);
+            updateNmapProgressUI('Connection error', 0, 0, null, 'error');
+            terminal.textContent = '[!] Web service communication breakdown: ' + err;
+            terminal.style.color = 'var(--accent-red)';
         });
     }
 </script>

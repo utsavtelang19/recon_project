@@ -24,13 +24,6 @@
             <button type="submit" style="width: 100%; margin-top: 10px;">Authorize & Connect</button>
         </form>
 
-        <div style="margin-top: 20px; padding: 12px; background: #0d1117; border: 1px dashed var(--border-color); border-radius: 4px; font-size: 12px;">
-            <div style="color: var(--accent-purple); font-weight: bold; margin-bottom: 4px;">[Default Admin Credentials]</div>
-            <div>Username: <strong style="color: #ffffff;">admin</strong></div>
-            <div>Password: <strong style="color: #ffffff;">Admin@123</strong></div>
-            <div style="color: var(--text-muted); font-size: 11px; margin-top: 4px;">(Provides full control to manage users, quotas & view all scans)</div>
-        </div>
-
         <div style="text-align: center; margin-top: 25px; font-size: 13px;">
             Don't have an account? 
             <a href="{{ url_for('auth.register') }}" style="color: var(--accent-green); text-decoration: none; font-weight: bold;">
